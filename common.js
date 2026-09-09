@@ -613,9 +613,10 @@
       (heading && heading.parentElement) ||
       doc.querySelector("main") ||
       doc.body
-    const campaignEndDate = parseFabCampaignEndDate(
-      normalizeText(heading && heading.textContent),
-    )
+    const campaignEndDate =
+      parseFabCampaignEndDate(
+        normalizeText(heading && heading.textContent),
+      ) || parseFabCampaignEndDateFromPrefetch(doc)
 
     const anchors = Array.from(
       root.querySelectorAll('a[href*="/listings/"]'),
@@ -888,7 +889,7 @@
   function parseFabCampaignEndDate(text, referenceDate) {
     const normalizedText = normalizeText(text)
     const match = normalizedText.match(
-      /UNTIL\s+([A-Z]+)\s+(\d{1,2})(?:,?\s*(\d{4}))?\s+AT\s+(\d{1,2}):(\d{2})\s*(AM|PM)\s*ET/iu,
+      /UNTIL\s+([A-Z]+)\s+(\d{1,2})(?:,?\s*(\d{4}))?\s+AT\s+(\d{1,2}):(\d{2})\s*(AM|PM)\s*E(?:DT|ST|T)?/iu,
     )
 
     const now = referenceDate instanceof Date ? referenceDate : new Date()
@@ -921,7 +922,7 @@
     }
 
     const beijingMatch = normalizedText.match(
-      /截至\s*(?:北京时间)?\s*(?:(\d{4})\s*年)?\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*(上午|下午|晚上|中午|凌晨)?\s*(\d{1,2}):(\d{2})/u,
+      /截至\s*(?:北京时间)?\s*(?:(\d{4})\s*年)?\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*(上午|下午|晚上|中午|凌晨)?\s*(\d{1,2})\s*(?:[:：]|点)\s*(\d{1,2})(?:\s*分)?/u,
     )
 
     if (!beijingMatch) {
@@ -992,6 +993,82 @@
     }
 
     return candidate ? candidate.toISOString() : null
+  }
+
+  function parseFabCampaignEndDateFromPrefetch(doc) {
+    if (!doc || typeof doc.querySelector !== "function") {
+      return null
+    }
+
+    const script = doc.querySelector("#js-json-data-prefetched-data")
+    const raw = script && (script.textContent || script.innerText)
+    if (!raw) {
+      return null
+    }
+
+    let payload = null
+    try {
+      payload = JSON.parse(raw)
+    } catch (_error) {
+      return null
+    }
+
+    const blade =
+      payload["/i/blades/free_content_blade"] ||
+      (payload.initialState &&
+        payload.initialState.api &&
+        payload.initialState.api["/i/blades/free_content_blade"] &&
+        payload.initialState.api["/i/blades/free_content_blade"].result)
+
+    const fromTitle = parseFabCampaignEndDate(blade && blade.title)
+    if (fromTitle) {
+      return fromTitle
+    }
+
+    const endDates = collectFabPrefetchEndDates(blade)
+    if (!endDates.length) {
+      return null
+    }
+
+    const counts = new Map()
+    for (const value of endDates) {
+      counts.set(value, (counts.get(value) || 0) + 1)
+    }
+
+    return Array.from(counts.entries()).sort((left, right) => {
+      if (right[1] !== left[1]) {
+        return right[1] - left[1]
+      }
+
+      return Date.parse(left[0]) - Date.parse(right[0])
+    })[0][0]
+  }
+
+  function collectFabPrefetchEndDates(value, results = []) {
+    if (!value || typeof value !== "object") {
+      return results
+    }
+
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        collectFabPrefetchEndDates(item, results)
+      }
+      return results
+    }
+
+    const candidate = value.discountEndDate
+    if (typeof candidate === "string") {
+      const parsed = Date.parse(candidate)
+      if (Number.isFinite(parsed)) {
+        results.push(new Date(parsed).toISOString())
+      }
+    }
+
+    for (const nested of Object.values(value)) {
+      collectFabPrefetchEndDates(nested, results)
+    }
+
+    return results
   }
 
   function buildEasternDate(year, monthIndex, day, hour, minute) {

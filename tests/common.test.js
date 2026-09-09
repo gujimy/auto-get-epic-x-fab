@@ -595,6 +595,109 @@ test("parseFabCampaignEndDate uses explicit English year when present", () => {
   assert.equal(parsed.startsWith("2026-05-05T"), true)
 })
 
+test("parseFabCampaignEndDate parses Chinese spoken-time heading", () => {
+  const parsed = common.parseFabCampaignEndDate(
+    "限时免费（截至北京时间 9 月 22 日晚上 9 点 59 分）",
+    new Date("2026-09-09T00:00:00.000Z"),
+  )
+
+  assert.equal(parsed, "2026-09-22T13:59:00.000Z")
+})
+
+test("parseFabCampaignEndDate parses truncated English EDT heading", () => {
+  const parsed = common.parseFabCampaignEndDate(
+    "Limited-Time Free (Until September 22 at 9:59 AM E",
+    new Date("2026-09-09T00:00:00.000Z"),
+  )
+
+  assert.equal(parsed, "2026-09-22T13:59:00.000Z")
+})
+
+test("parseFabListingsFromDocument falls back to prefetch discountEndDate", () => {
+  const heading = {
+    textContent: "限时免费",
+    parentElement: null,
+  }
+  const prefetchScript = {
+    id: "js-json-data-prefetched-data",
+    textContent: JSON.stringify({
+      "/i/blades/free_content_blade": {
+        title: "Limited-Time Free (Until September 22 at 9:59 AM E",
+        tiles: [
+          {
+            listing: {
+              licenses: [
+                {
+                  priceTier: {
+                    discountEndDate: "2026-09-22T13:59:00Z",
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    }),
+  }
+  const ownedAnchor = {
+    textContent: "Sharur's Normandy Village + PCG Plants",
+    getAttribute(name) {
+      if (name === "href") {
+        return "/listings/bf734560-f98b-4e4d-9a6c-e473b910a780"
+      }
+
+      return null
+    },
+    closest() {
+      return {
+        textContent: "Sharur's Normandy Village + PCG Plants 已保存到我的库",
+        querySelectorAll() {
+          return []
+        },
+      }
+    },
+    parentElement: null,
+  }
+  const root = {
+    querySelectorAll(selector) {
+      return selector === 'a[href*="/listings/"]' ? [ownedAnchor] : []
+    },
+  }
+  const fakeDocument = {
+    querySelectorAll(selector) {
+      if (selector === "h1, h2, h3") {
+        return [heading]
+      }
+
+      if (selector === 'a[href*="/listings/"]') {
+        return [ownedAnchor]
+      }
+
+      return []
+    },
+    querySelector(selector) {
+      if (selector === "main") {
+        return root
+      }
+
+      if (selector === "#js-json-data-prefetched-data") {
+        return prefetchScript
+      }
+
+      return null
+    },
+    body: root,
+    location: {
+      href: "https://www.fab.com/limited-time-free",
+    },
+  }
+
+  const parsed = common.parseFabListingsFromDocument(fakeDocument)
+
+  assert.equal(parsed.length, 1)
+  assert.equal(parsed[0].endDate, "2026-09-22T13:59:00.000Z")
+})
+
 test("parseEpicProductEndDate parses visible epic page deadline text", () => {
   const fakeDocument = {
     body: {
