@@ -81,15 +81,31 @@
     /支付方式\s*[:：]\s*\S/u,
   ]
 
-  const CLOUDFLARE_PATTERNS = [
-    /cloudflare/iu,
-    /turnstile/iu,
+  // 仅匹配 Cloudflare 挑战页的“可见文案”。
+  // 注意：不要匹配裸 /cloudflare/ —— Epic 页脚会加载
+  // static.cloudflareinsights.com/beacon.min.js 统计脚本，
+  // 那会让正常商品页被误判为挑战页。
+  const CLOUDFLARE_TEXT_PATTERNS = [
     /one more step/iu,
     /enable javascript and cookies to continue/iu,
     /请完成安全检查以继续/iu,
     /再进行一步操作/iu,
     /security check to continue/iu,
+    /verify you are human/iu,
+    /正在验证您是否是真人/iu,
   ]
+
+  // HTML 结构层面的强特征，命中即判定为挑战页。
+  const CLOUDFLARE_STRUCTURE_SELECTORS = [
+    'iframe[src*="challenges.cloudflare.com"]',
+    'input[name="cf-turnstile-response"]',
+    "#challenge-running",
+    "#challenge-form",
+  ]
+
+  // Epic 快捷购买的 hCaptcha 挑战容器 ID 前缀，
+  // 用于区分“Epic 自己的快捷购买验证”与“Cloudflare 挑战页”。
+  const EPIC_HCAPTCHA_ID_PREFIX = "h_captcha_"
 
   const MONTH_INDEX = {
     january: 0,
@@ -687,21 +703,134 @@
       return false
     }
 
-    const text = getDocumentText(doc)
-    const html = normalizeUpper(
-      doc.documentElement ? doc.documentElement.innerHTML.slice(0, 8000) : "",
-    )
-
-    if (
-      doc.querySelector('iframe[src*="challenges.cloudflare.com"]') ||
-      doc.querySelector('input[name="cf-turnstile-response"]')
-    ) {
-      return true
+    // 结构特征优先：真实挑战页一定有这些节点。
+    if (typeof doc.querySelector === "function") {
+      for (const selector of CLOUDFLARE_STRUCTURE_SELECTORS) {
+        if (doc.querySelector(selector)) {
+          return true
+        }
+      }
     }
 
-    return CLOUDFLARE_PATTERNS.some(
-      (pattern) => pattern.test(text) || pattern.test(html),
+    // 没有任何挑战文案信号时直接放行，避免误伤正常商品页。
+    const text = getDocumentText(doc)
+    return CLOUDFLARE_TEXT_PATTERNS.some((pattern) => pattern.test(text))
+  }
+
+  // Epic 新版把购买流程改成页内 "quick purchase" 弹层，
+  // 弹层内会渲染 hCaptcha 挑战（ID 形如
+  // h_captcha_challenge_egs_quick_purchase_prod）。
+  // 该验证需要人工完成，自动化应停下并保留标签页。
+  //
+  // 注意：验证通过后 hCaptcha 的 DOM 节点并不会被移除，
+  // 只是把容器隐藏（visibility: hidden + iframe[aria-hidden=true]）。
+  // 因此必须判断“是否真正可见”，否则会把已通过的页面误判为待验证。
+  function getEpicCaptchaChallengeNode(doc) {
+    if (!doc || typeof doc.querySelectorAll !== "function") {
+      return null
+    }
+
+    const nodes = Array.from(
+      doc.querySelectorAll(
+        `[id^="${EPIC_HCAPTCHA_ID_PREFIX}challenge_"],[id^="${EPIC_HCAPTCHA_ID_PREFIX}checkbox_"]`,
+      ),
     )
+
+    return nodes.find((node) => isNodeVisuallyPresent(node, doc)) || null
+  }
+
+  function isEpicCaptchaChallengeVisible(doc) {
+    return Boolean(getEpicCaptchaChallengeNode(doc))
+  }
+
+  function isNodeVisuallyPresent(node, doc) {
+    if (!node) {
+      return false
+    }
+
+    const view =
+      (doc && doc.defaultView) ||
+      (typeof window !== "undefined" ? window : null)
+
+    // 逐级向上检查祖先：hCaptcha 会把 challenge 容器本身设为
+    // visibility: hidden，或在其外层包装节点头上打 aria-hidden。
+    let current = node
+    for (let depth = 0; current && depth < 12; depth += 1) {
+      if (current.getAttribute && current.getAttribute("aria-hidden") === "true") {
+        return false
+      }
+
+      if (view && typeof view.getComputedStyle === "function") {
+        const style = view.getComputedStyle(current)
+        if (
+          style &&
+          (style.display === "none" ||
+            style.visibility === "hidden" ||
+            style.opacity === "0")
+        ) {
+          return false
+        }
+      }
+
+      current = current.parentElement || null
+    }
+
+    // 验证通过后 hCaptcha 只隐藏内容、不移除节点：
+    //   - challenge 容器变成 visibility: hidden
+    //   - checkbox 容器保留但高度归零、内部没有可见的挑战 iframe
+    // 因此这里要求「存在一个真正可见的 hCaptcha iframe」才算待验证。
+    // 注意节点自身可能不含 iframe（hCaptcha 会把 iframe 渲染到别处），
+    // 所以同时检查节点自身与最近的包裹容器。
+    const searchRoots = [node, node.parentElement].filter(Boolean)
+    const innerFrames = []
+    for (const root of searchRoots) {
+      if (typeof root.querySelectorAll !== "function") {
+        continue
+      }
+
+      for (const frame of Array.from(root.querySelectorAll("iframe"))) {
+        if (!innerFrames.includes(frame)) {
+          innerFrames.push(frame)
+        }
+      }
+    }
+
+    if (!innerFrames.length) {
+      // 没有承载挑战的 iframe 时，退回到尺寸判断：
+      // 零尺寸说明该容器只是占位空壳。
+      return typeof node.getBoundingClientRect === "function"
+        ? node.getBoundingClientRect().height > 0
+        : false
+    }
+
+    return innerFrames.some((frame) => isHcaptchaFrameActive(frame, view))
+  }
+
+  function isHcaptchaFrameActive(frame, view) {
+    if (!frame) {
+      return false
+    }
+
+    if (frame.getAttribute && frame.getAttribute("aria-hidden") === "true") {
+      return false
+    }
+
+    const src = String(frame.getAttribute("src") || frame.src || "")
+    if (!/hcaptcha\.com/iu.test(src)) {
+      return false
+    }
+
+    if (view && typeof view.getComputedStyle === "function") {
+      const style = view.getComputedStyle(frame)
+      if (
+        style &&
+        (style.display === "none" || style.visibility === "hidden")
+      ) {
+        return false
+      }
+    }
+
+    return true
   }
 
   function extractEpicPageState(doc) {
@@ -1158,6 +1287,7 @@
     formatRemainingTime,
     formatResultLabel,
     isCloudflareChallengePage,
+    isEpicCaptchaChallengeVisible,
     isEpicLoginPage,
     isSafeZeroPriceContext,
     mergeSettings,

@@ -6,6 +6,7 @@ const {
   extractFabPageState,
   formatResultLabel,
   isCloudflareChallengePage,
+  isEpicCaptchaChallengeVisible,
   isEpicLoginPage,
   isSafeZeroPriceContext,
   normalizeText,
@@ -93,8 +94,35 @@ const EPIC_CHECKOUT_SELECTORS = {
 }
 
 const EPIC_PURCHASE_SELECTORS = {
+  // 旧前端（egs-v1）用的稳定 data-testid，保留兼容。
   ctaButton: 'button[data-testid="purchase-cta-button"]',
 }
+
+// Epic 新前端（egs-v2）不再输出 data-testid，CTA 使用 Vite CSS Modules
+// 生成形如 `_sidebarBuyButton_96vuv_33` 的类名。
+// 其中 `_sidebarBuyButton_` 是开发者手写的语义前缀，哈希变化不影响匹配，
+// 因此按前缀定位比写死哈希更稳。
+const EPIC_CSS_MODULE_PREFIX = {
+  sidebarBuyButton: "_sidebarBuyButton_",
+}
+
+// Epic 新版页内快捷购买（quick purchase）走「全屏 Modal + 同源 iframe」，
+// iframe 地址为 /checkout?purchaseToken=...#/free-checkout。
+// 由于与顶层同源，content script 可以直接访问并操作其中的按钮。
+const EPIC_QUICK_PURCHASE_SELECTORS = {
+  checkoutFrame: 'iframe[src*="/checkout"]',
+  captchaChallenge: '[id^="h_captcha_challenge_"]',
+  captchaCheckbox: '[id^="h_captcha_checkbox_"]',
+  dialog: '[role="dialog"], [data-testid="content-gate"]',
+}
+
+// /checkout iframe 内「添加到库」的候选文案。
+const EPIC_CHECKOUT_ADD_TO_LIBRARY = [
+  "添加到库",
+  "添加至库",
+  "加入库",
+  "ADD TO LIBRARY",
+]
 
 const HOSTED_PAYMENT_SELECTORS = {
   confirmContainer: [
@@ -209,6 +237,13 @@ async function handleAutomationStep(message) {
 async function handleEpicStep({ mode }) {
   const pageEndDate = parseEpicProductEndDate(document)
 
+  // 当 content script 被注入到 /checkout iframe 自身时，
+  // 该 frame 就是结算页，应优先处理，避免误走到「点获取」分支。
+  // 必须放在 Cloudflare / captcha 判定之前。
+  if (mode === "claim" && isEpicCheckoutDocumentSelf()) {
+    return await trySubmitEpicCheckoutSelf(pageEndDate)
+  }
+
   // Detect region block — check main page URL or iframe content
   if (/\/purchase\/blocked/iu.test(location.href)) {
     return result("error", "本产品在你所在区域不可用", 0, { pageEndDate })
@@ -234,6 +269,17 @@ async function handleEpicStep({ mode }) {
     return result(
       "challenge-required",
       "Epic 当前出现 Cloudflare 验证，请手动完成后重试",
+      0,
+      { keepTabOpen: true, pageEndDate },
+    )
+  }
+
+  // Epic 新版快捷购买会在点击「获取」后弹出 hCaptcha，
+  // 需要人工完成。命中即停下并保留标签页，等待主人处理。
+  if (isEpicCaptchaChallengeVisible(document)) {
+    return result(
+      "challenge-required",
+      "Epic 快捷购买需要完成 hCaptcha 验证，请手动完成后继续",
       0,
       { keepTabOpen: true, pageEndDate },
     )
@@ -270,6 +316,13 @@ async function handleEpicStep({ mode }) {
     return result("already-owned", "检测到按钮已显示在库中", 0, {
       pageEndDate,
     })
+  }
+
+  if (mode === "claim" && getEpicCheckoutFrame()) {
+    const checkoutResult = await trySubmitEpicCheckout(pageEndDate)
+    if (checkoutResult) {
+      return checkoutResult
+    }
   }
 
   if (mode === "claim" && isHostedPaymentCheckoutPage()) {
@@ -321,6 +374,95 @@ async function handleEpicStep({ mode }) {
   return result("needs-manual", "未识别到 Epic 可自动操作按钮", 0, {
     pageEndDate,
   })
+}
+
+// 处理新版快捷购买的 /checkout iframe。
+// 返回 null 表示无法继续（交给后续通用分支兜底）。
+async function trySubmitEpicCheckout(pageEndDate) {
+  // 结算页在 iframe 内，顶层看不到零价文案，
+  // 因此这里不做零价校验，而是校验 iframe 自身的免费结算特征。
+  if (!isEpicCheckoutReady()) {
+    return result(
+      "navigating",
+      "Epic 结算页仍在加载，等待添加到库按钮出现",
+      1500,
+      { pageEndDate },
+    )
+  }
+
+  ensureCheckoutCheckboxesChecked()
+
+  if (clickEpicCheckoutAddToLibrary()) {
+    return result("navigating", "已点击 Epic 添加到库按钮", 1800, {
+      pageEndDate,
+    })
+  }
+
+  return result(
+    "navigating",
+    "Epic 结算页已打开，等待添加到库按钮可点击",
+    1200,
+    { pageEndDate },
+  )
+}
+
+// 当 content script 恰好被注入到 /checkout iframe 自身时，
+// 该 frame 的 document 就是结算页，可以直接操作。
+function isEpicCheckoutDocumentSelf() {
+  if (!/^\/(?:[a-z-]{2,10}\/)?checkout\b/iu.test(location.pathname)) {
+    return false
+  }
+
+  return Boolean(document.body && isEpicCheckoutDocumentReady(document))
+}
+
+function isEpicCheckoutDocumentReady(checkoutDocument) {
+  const text = normalizeText(checkoutDocument.body && checkoutDocument.body.innerText)
+  return /这是免费内容|FREE CONTENT|THIS IS FREE|添加到库|ADD TO LIBRARY/iu.test(text)
+}
+
+async function trySubmitEpicCheckoutSelf(pageEndDate) {
+  if (!isEpicCheckoutDocumentReady(document)) {
+    return result(
+      "navigating",
+      "Epic 结算页仍在加载，等待添加到库按钮出现",
+      1500,
+      { pageEndDate },
+    )
+  }
+
+  ensureAllCheckboxesChecked()
+
+  const button = findEpicCheckoutButton(document, EPIC_CHECKOUT_ADD_TO_LIBRARY)
+  if (clickElementRobust(button)) {
+    return result("navigating", "已点击 Epic 添加到库按钮", 1800, {
+      pageEndDate,
+    })
+  }
+
+  return result(
+    "navigating",
+    "Epic 结算页已打开，等待添加到库按钮可点击",
+    1200,
+    { pageEndDate },
+  )
+}
+
+function ensureCheckoutCheckboxesChecked() {
+  const checkoutDocument = getEpicCheckoutDocument()
+  if (!checkoutDocument) {
+    return
+  }
+
+  const checkboxes = Array.from(
+    checkoutDocument.querySelectorAll('input[type="checkbox"]'),
+  )
+
+  for (const checkbox of checkboxes) {
+    if (!checkbox.checked) {
+      checkbox.click()
+    }
+  }
 }
 
 async function trySubmitEpicOrder(pageEndDate) {
@@ -561,7 +703,42 @@ function hasVisibleMatch(candidates) {
 }
 
 function getEpicPurchaseCtaButton() {
-  return document.querySelector(EPIC_PURCHASE_SELECTORS.ctaButton)
+  // 旧前端：优先用 data-testid。
+  const legacyButton = document.querySelector(EPIC_PURCHASE_SELECTORS.ctaButton)
+  if (legacyButton) {
+    return legacyButton
+  }
+
+  return findEpicCssModuleButton(EPIC_CSS_MODULE_PREFIX.sidebarBuyButton)
+}
+
+// 按 CSS Modules 语义前缀查找按钮。
+// 类名格式为 `_sidebarBuyButton_<hash>_<index>`，
+// 用 classList 逐项 startsWith 判断，避免拼接属性选择器时被哈希干扰。
+function findEpicCssModuleButton(prefix) {
+  const buttons = Array.from(document.querySelectorAll("button"))
+  for (const button of buttons) {
+    if (hasCssModuleClassPrefix(button, prefix)) {
+      return button
+    }
+  }
+
+  return null
+}
+
+function hasCssModuleClassPrefix(element, prefix) {
+  const classList = element && element.classList
+  if (!classList || !prefix) {
+    return false
+  }
+
+  for (const className of classList) {
+    if (className.startsWith(prefix)) {
+      return true
+    }
+  }
+
+  return false
 }
 
 function isEpicOwnedPurchaseButton(button) {
@@ -784,8 +961,124 @@ function isHostedPaymentCheckoutPage() {
     return true
   }
 
+  // Epic 新版页内快捷购买弹层：出现 hCaptcha 或 /checkout iframe 即视为已进入结算流程。
+  if (isEpicQuickPurchaseOverlayPresent()) {
+    return true
+  }
+
+  // 结算页自身（/checkout iframe 或顶层直接打开 /checkout）。
+  if (isEpicCheckoutDocumentSelf()) {
+    return true
+  }
+
   const text = normalizeText(document.body && document.body.innerText)
   return /REVIEW AND PLACE ORDER|ORDER SUMMARY|PLACE ORDER|CHECKOUT|ADD TO LIBRARY|THIS IS FREE/iu.test(text)
+}
+
+function isEpicQuickPurchaseOverlayPresent() {
+  if (getEpicCheckoutFrame()) {
+    return true
+  }
+
+  return Boolean(
+    document.querySelector(EPIC_QUICK_PURCHASE_SELECTORS.captchaChallenge) ||
+      document.querySelector(EPIC_QUICK_PURCHASE_SELECTORS.captchaCheckbox),
+  )
+}
+
+// 取回同源的 /checkout iframe。跨域时返回 null 交给调用方降级处理。
+function getEpicCheckoutFrame() {
+  const frame = document.querySelector(EPIC_QUICK_PURCHASE_SELECTORS.checkoutFrame)
+  if (!frame) {
+    return null
+  }
+
+  try {
+    return frame.contentDocument ? frame : null
+  } catch (_error) {
+    return null
+  }
+}
+
+function getEpicCheckoutDocument() {
+  const frame = getEpicCheckoutFrame()
+  return frame ? frame.contentDocument : null
+}
+
+// 在 /checkout iframe 内点击「添加到库」。
+// 新版前端不输出 data-testid，只能按可见文案定位。
+function clickEpicCheckoutAddToLibrary() {
+  const checkoutDocument = getEpicCheckoutDocument()
+  if (!checkoutDocument) {
+    return false
+  }
+
+  const button = findEpicCheckoutButton(
+    checkoutDocument,
+    EPIC_CHECKOUT_ADD_TO_LIBRARY,
+  )
+
+  return clickElementRobust(button)
+}
+
+function findEpicCheckoutButton(checkoutDocument, candidates) {
+  const nodes = Array.from(
+    checkoutDocument.querySelectorAll(
+      'button, a, input[type="submit"], input[type="button"]',
+    ),
+  )
+  const matches = []
+
+  for (const node of nodes) {
+    const text = getButtonText(node)
+    if (!text || !isElementActionable(node)) {
+      continue
+    }
+
+    for (let index = 0; index < candidates.length; index += 1) {
+      const candidate = normalizeText(candidates[index]).toUpperCase()
+      if (!candidate) {
+        continue
+      }
+
+      if (text === candidate || text.includes(candidate)) {
+        matches.push({
+          node,
+          index,
+          exact: text === candidate ? 1 : 0,
+          length: text.length,
+        })
+        break
+      }
+    }
+  }
+
+  // 与顶层按钮一致：优先精确匹配，其次按候选顺序，最后取较短的文案，
+  // 避免命中「最终用户许可协议」这类更长的干扰按钮。
+  matches.sort((left, right) => {
+    if (right.exact !== left.exact) {
+      return right.exact - left.exact
+    }
+
+    if (left.index !== right.index) {
+      return left.index - right.index
+    }
+
+    return left.length - right.length
+  })
+
+  return matches[0] ? matches[0].node : null
+}
+
+// /checkout iframe 是否已经加载到可提交状态。
+// 用「这是免费内容」等零价文案判断，避免在加载中误判。
+function isEpicCheckoutReady() {
+  const checkoutDocument = getEpicCheckoutDocument()
+  if (!checkoutDocument || !checkoutDocument.body) {
+    return false
+  }
+
+  return isEpicCheckoutDocumentReady(checkoutDocument)
 }
 
 function isHostedPaymentLoadingState() {
@@ -864,8 +1157,15 @@ function hasEpicActivePurchaseFlow() {
   if (
     /\/purchase(?:\/|$|\?)/iu.test(location.href) ||
     /[?&]offers=/iu.test(location.href) ||
-    /[?&]showNavigation=true/iu.test(location.href)
+    /[?&]showNavigation=true/iu.test(location.href) ||
+    /[?&]purchaseToken=/iu.test(location.href) ||
+    /^\/(?:[a-z-]{2,10}\/)?checkout\b/iu.test(location.pathname)
   ) {
+    return true
+  }
+
+  // 新版快捷购买：顶层 URL 不变，结算在 /checkout 同源 iframe 内。
+  if (getEpicCheckoutFrame()) {
     return true
   }
 
@@ -981,6 +1281,9 @@ function collectAutomationDebug(site, step) {
     hasGenericSuccess: hasSuccessState(),
     hostedConfirmButton: getButtonSnapshotBySelectors(HOSTED_PAYMENT_SELECTORS.confirmButton),
     epicCtaButton: getButtonSnapshotBySelectors([EPIC_PURCHASE_SELECTORS.ctaButton]),
+    epicQuickBuyButton: getEpicQuickBuyButtonSnapshot(),
+    epicCaptcha: isEpicCaptchaChallengeVisible(document),
+    epicQuickPurchaseOverlay: isEpicQuickPurchaseOverlayPresent(),
     matchedFabOrderButtons: listMatchedButtons(BUTTON_TEXT.fabOrder),
     matchedEpicOrderButtons: listMatchedButtons(BUTTON_TEXT.epicOrder),
     pageTextHint: normalizeText(pageText).slice(0, 200),
@@ -1006,6 +1309,25 @@ function getButtonSnapshotBySelectors(selectors) {
   }
 
   return null
+}
+
+// 新版前端的 CTA 没有 data-testid，单独输出一份快照，
+// 便于调试日志区分「按钮不存在」与「按钮存在但不可点」。
+function getEpicQuickBuyButtonSnapshot() {
+  const button = findEpicCssModuleButton(EPIC_CSS_MODULE_PREFIX.sidebarBuyButton)
+  if (!button) {
+    return null
+  }
+
+  return {
+    source: "css-module:_sidebarBuyButton_",
+    text: getButtonText(button),
+    disabled: Boolean(button.disabled),
+    ariaDisabled: button.getAttribute
+      ? button.getAttribute("aria-disabled")
+      : null,
+    actionable: isElementActionable(button),
+  }
 }
 
 function listMatchedButtons(candidates) {

@@ -281,6 +281,161 @@ test("isCloudflareChallengePage detects Cloudflare challenge text", () => {
   assert.equal(common.isCloudflareChallengePage(fakeDocument), true)
 })
 
+test("isCloudflareChallengePage ignores Epic footer analytics scripts", () => {
+  // 回归：Epic 商品页页脚会加载 cloudflareinsights 统计脚本，
+  // 早期实现用裸 /cloudflare/ 匹配 HTML/文案，会把正常商品页误判为挑战页。
+  const fakeDocument = {
+    body: {
+      innerText: "Bad Cheese 免费 获取 优惠截止于2026/10/22",
+      textContent: "Bad Cheese 免费 获取 优惠截止于2026/10/22",
+    },
+    documentElement: {
+      innerHTML:
+        '<script src="https://static.cloudflareinsights.com/beacon.min.js"></script>',
+    },
+    querySelector() {
+      return null
+    },
+  }
+
+  assert.equal(common.isCloudflareChallengePage(fakeDocument), false)
+})
+
+test("isCloudflareChallengePage still detects the challenge structure", () => {
+  const fakeDocument = {
+    body: {
+      innerText: "Checking your browser",
+      textContent: "Checking your browser",
+    },
+    querySelector(selector) {
+      return selector === 'iframe[src*="challenges.cloudflare.com"]'
+        ? { tagName: "IFRAME" }
+        : null
+    },
+  }
+
+  assert.equal(common.isCloudflareChallengePage(fakeDocument), true)
+})
+
+test("isEpicCaptchaChallengeVisible detects a pending hCaptcha widget", () => {
+  // 待验证状态：challenge 容器可见，且内部有可见的 hCaptcha iframe。
+  const activeFrame = {
+    src: "https://newassets.hcaptcha.com/captcha/v1/xxx/static/hcaptcha.html#frame=challenge",
+    getAttribute(name) {
+      return name === "src" ? this.src : null
+    },
+  }
+
+  const challengeNode = {
+    id: "h_captcha_challenge_egs_quick_purchase_prod",
+    getAttribute() {
+      return null
+    },
+    parentElement: null,
+    getBoundingClientRect() {
+      return { width: 520, height: 575 }
+    },
+    querySelectorAll(selector) {
+      return selector === "iframe" ? [activeFrame] : []
+    },
+  }
+
+  const fakeDocument = {
+    defaultView: {
+      getComputedStyle() {
+        return { display: "block", visibility: "visible", opacity: "1" }
+      },
+    },
+    querySelectorAll(selector) {
+      return selector.includes("h_captcha_") ? [challengeNode] : []
+    },
+  }
+
+  assert.equal(common.isEpicCaptchaChallengeVisible(fakeDocument), true)
+})
+
+test("isEpicCaptchaChallengeVisible ignores an already-solved hCaptcha widget", () => {
+  // 回归：验证通过后 hCaptcha 节点不会被移除，只是被隐藏。
+  // 若不检查可见性，已通过的页面会被永久误判为待验证。
+  const hiddenFrame = {
+    src: "https://newassets.hcaptcha.com/captcha/v1/xxx/static/hcaptcha.html",
+    getAttribute(name) {
+      return name === "aria-hidden" ? "true" : null
+    },
+  }
+
+  const challengeNode = {
+    id: "h_captcha_challenge_egs_quick_purchase_prod",
+    // 容器自身 visibility: hidden，即 hCaptcha 完成後的隐藏方式。
+    getAttribute() {
+      return null
+    },
+    parentElement: null,
+    getBoundingClientRect() {
+      return { width: 520, height: 575 }
+    },
+    querySelectorAll(selector) {
+      return selector === "iframe" ? [hiddenFrame] : []
+    },
+  }
+
+  const fakeDocument = {
+    defaultView: {
+      getComputedStyle(node) {
+        return node === challengeNode
+          ? { display: "block", visibility: "hidden", opacity: "1" }
+          : { display: "inline", visibility: "visible", opacity: "1" }
+      },
+    },
+    querySelectorAll(selector) {
+      return selector.includes("h_captcha_") ? [challengeNode] : []
+    },
+  }
+
+  assert.equal(common.isEpicCaptchaChallengeVisible(fakeDocument), false)
+})
+
+test("isEpicCaptchaChallengeVisible ignores an empty hCaptcha placeholder", () => {
+  // 回归：验证通过后 checkbox 容器仍存在（visibility: visible），
+  // 但高度为 0 且内部没有可见的挑战 iframe，不应被判为待验证。
+  const checkboxNode = {
+    id: "h_captcha_checkbox_egs_quick_purchase_prod",
+    getAttribute() {
+      return null
+    },
+    parentElement: null,
+    getBoundingClientRect() {
+      return { width: 914, height: 0 }
+    },
+    querySelectorAll() {
+      return []
+    },
+  }
+
+  const fakeDocument = {
+    defaultView: {
+      getComputedStyle() {
+        return { display: "block", visibility: "visible", opacity: "1" }
+      },
+    },
+    querySelectorAll(selector) {
+      return selector.includes("h_captcha_") ? [checkboxNode] : []
+    },
+  }
+
+  assert.equal(common.isEpicCaptchaChallengeVisible(fakeDocument), false)
+})
+
+test("isEpicCaptchaChallengeVisible returns false when no widget exists", () => {
+  const fakeDocument = {
+    querySelectorAll() {
+      return []
+    },
+  }
+
+  assert.equal(common.isEpicCaptchaChallengeVisible(fakeDocument), false)
+})
+
 test("isSafeZeroPriceContext accepts explicit zero discount checkout", () => {
   const fakeDocument = {
     body: {
