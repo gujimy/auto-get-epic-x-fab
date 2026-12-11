@@ -869,6 +869,37 @@ test("parseEpicProductEndDate parses visible epic page deadline text", () => {
   assert.equal(parsed, "2026-04-30T01:00:00.000Z")
 })
 
+test("isEpicRegionBlockedDocument detects the checkout iframe region message", () => {
+  // 回归：新版区域提示渲染在同源 /checkout iframe 内，顶层 document 看不到。
+  const fakeDocument = {
+    body: {
+      innerText: "结账\n本产品在你所在区域不可用\n继续浏览",
+      textContent: "结账 本产品在你所在区域不可用 继续浏览",
+    },
+  }
+
+  assert.equal(common.isEpicRegionBlockedDocument(fakeDocument), true)
+  assert.equal(common.extractEpicPageState(fakeDocument), "region-blocked")
+})
+
+test("isEpicRegionBlockedDocument ignores a normal claimable product page", () => {
+  const fakeDocument = {
+    body: {
+      innerText: "Skull and Bones 免费 获取 优惠截止于2026/12/18 00:00",
+      textContent: "Skull and Bones 免费 获取 优惠截止于2026/12/18 00:00",
+    },
+    location: {
+      href: "https://store.epicgames.com/zh-CN/p/skull-and-bones",
+    },
+    querySelector() {
+      return null
+    },
+  }
+
+  assert.equal(common.isEpicRegionBlockedDocument(fakeDocument), false)
+  assert.equal(common.formatResultLabel("region-blocked"), "区域不可用")
+})
+
 function createFakeNode(options) {
   const node = {
     tagName: options && options.tagName ? options.tagName : "DIV",

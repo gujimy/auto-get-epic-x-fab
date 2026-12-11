@@ -396,7 +396,8 @@ select:focus {
 .status.login-required,
 .status.error,
 .status.needs-manual,
-.status.challenge-required {
+.status.challenge-required,
+.status.region-blocked {
   background: var(--error-soft);
   color: var(--error);
 }

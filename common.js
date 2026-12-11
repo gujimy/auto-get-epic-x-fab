@@ -35,6 +35,7 @@
     "challenge-required": "需要 Cloudflare 验证",
     "login-required": "需要登录",
     "needs-manual": "需要人工确认",
+    "region-blocked": "区域不可用",
     error: "失败",
     unknown: "未知",
   }
@@ -106,6 +107,19 @@
   // Epic 快捷购买的 hCaptcha 挑战容器 ID 前缀，
   // 用于区分“Epic 自己的快捷购买验证”与“Cloudflare 挑战页”。
   const EPIC_HCAPTCHA_ID_PREFIX = "h_captcha_"
+
+  // Epic 新版结算页（/checkout iframe）在区域受限时会渲染
+  // 「本产品在你所在区域不可用 / 继续浏览」，而不是购买按钮。
+  // 该文案位于同源 iframe 内，顶层 document 的 innerText 看不到。
+  const EPIC_REGION_BLOCKED_PATTERNS = [
+    /本产品在你所在区域不可用/iu,
+    /本产品在你所在地区不可用/iu,
+    /此产品在你所在区域不可用/iu,
+    /此产品在你所在地区不可用/iu,
+    /not available in your region/iu,
+    /not available in your country/iu,
+    /unavailable in your region/iu,
+  ]
 
   const MONTH_INDEX = {
     january: 0,
@@ -838,6 +852,10 @@
       return "challenge-required"
     }
 
+    if (isEpicRegionBlockedDocument(doc)) {
+      return "region-blocked"
+    }
+
     const text = getDocumentText(doc)
     if (isEpicLoginPage(doc.location.href)) {
       return "login-required"
@@ -901,6 +919,11 @@
     }
 
     return "unknown"
+  }
+
+  function isEpicRegionBlockedDocument(doc) {
+    const text = getDocumentText(doc)
+    return EPIC_REGION_BLOCKED_PATTERNS.some((pattern) => pattern.test(text))
   }
 
   function isEpicLoginPage(url) {
@@ -1289,6 +1312,7 @@
     isCloudflareChallengePage,
     isEpicCaptchaChallengeVisible,
     isEpicLoginPage,
+    isEpicRegionBlockedDocument,
     isSafeZeroPriceContext,
     mergeSettings,
     normalizeText,

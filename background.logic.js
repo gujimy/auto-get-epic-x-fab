@@ -10,6 +10,7 @@
   const RESPONSE_STATUS_PRIORITY = {
     claimed: 100,
     "already-owned": 90,
+    "region-blocked": 85,
     navigating: 80,
     "challenge-required": 70,
     "login-required": 60,
@@ -18,7 +19,13 @@
     error: 10,
     unknown: 0,
   }
-  const COMPLETED_CLAIM_STATUSES = new Set(["claimed", "already-owned"])
+  // 区域不可用同样意味着当前批次无法再领取，应记录下次自动执行时间，
+  // 避免自动任务每分钟重复打开页面确认。
+  const COMPLETED_CLAIM_STATUSES = new Set([
+    "claimed",
+    "already-owned",
+    "region-blocked",
+  ])
   const DEFAULT_ALARM_DELAY_MINUTES = 1
   // 平台到点后通常不会立刻刷新可领状态，自动领取延后一段时间再启动
   const CLAIM_START_DELAY_MS = 10 * 60 * 1000

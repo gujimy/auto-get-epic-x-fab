@@ -54,6 +54,23 @@ test("pickBestFrameResponse prefers higher-priority child frame response", () =>
   assert.equal(response.status, "navigating")
 })
 
+test("pickBestFrameResponse prefers region-blocked over navigating", () => {
+  const response = backgroundLogic.pickBestFrameResponse([
+    {
+      frameId: 0,
+      status: "navigating",
+      message: "顶层结算页仍在等待添加到库按钮",
+    },
+    {
+      frameId: 12,
+      status: "region-blocked",
+      message: "本产品在你所在区域不可用，无法领取",
+    },
+  ])
+
+  assert.equal(response.status, "region-blocked")
+})
+
 test("shouldSkipFabDetailInspection only skips auto runs with owned items before deadline", () => {
   const items = [
     {
@@ -139,6 +156,35 @@ test("buildSuccessfulExecutionRecord records next auto run after completed batch
   assert.equal(record.lastSuccessAt, "2026-04-24T00:00:00.000Z")
   // 到点后延后 10 分钟再自动执行，给平台刷新留缓冲
   assert.equal(record.nextAutoRunAt, "2026-04-30T15:10:00.000Z")
+})
+
+test("buildSuccessfulExecutionRecord records next auto run for region-blocked batch", () => {
+  // 回归：区域不可用也应写入 nextAutoRunAt，否则自动任务每分钟重复开页面。
+  const record = backgroundLogic.buildSuccessfulExecutionRecord(
+    "epic",
+    [
+      {
+        id: "game-1",
+        claimResult: "region-blocked",
+        endDate: "2026-12-17T16:00:00.000Z",
+      },
+    ],
+    [],
+    {
+      nowMs: Date.parse("2026-12-11T08:00:00.000Z"),
+      recordedAt: "2026-12-11T08:00:00.000Z",
+    },
+  )
+
+  assert.ok(record)
+  assert.equal(record.nextAutoRunAt, "2026-12-17T16:10:00.000Z")
+
+  assert.equal(
+    backgroundLogic.shouldSkipSiteAutoRun(record, {
+      nowMs: Date.parse("2026-12-12T08:00:00.000Z"),
+    }),
+    true,
+  )
 })
 
 test("pickNextAutoRunAt delays start and end times by claim start buffer", () => {

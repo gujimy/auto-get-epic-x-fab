@@ -8,6 +8,7 @@ const {
   isCloudflareChallengePage,
   isEpicCaptchaChallengeVisible,
   isEpicLoginPage,
+  isEpicRegionBlockedDocument,
   isSafeZeroPriceContext,
   normalizeText,
   parseEpicProductEndDate,
@@ -237,32 +238,19 @@ async function handleAutomationStep(message) {
 async function handleEpicStep({ mode }) {
   const pageEndDate = parseEpicProductEndDate(document)
 
+  // 区域限制必须最先判断，否则会在结算页循环等待「添加到库」按钮直到步数上限，
+  // 最终落到「需要人工确认」。新版区域提示位于同源 /checkout iframe 内。
+  if (isEpicRegionBlocked()) {
+    return result("region-blocked", "本产品在你所在区域不可用，无法领取", 0, {
+      pageEndDate,
+    })
+  }
+
   // 当 content script 被注入到 /checkout iframe 自身时，
   // 该 frame 就是结算页，应优先处理，避免误走到「点获取」分支。
   // 必须放在 Cloudflare / captcha 判定之前。
   if (mode === "claim" && isEpicCheckoutDocumentSelf()) {
     return await trySubmitEpicCheckoutSelf(pageEndDate)
-  }
-
-  // Detect region block — check main page URL or iframe content
-  if (/\/purchase\/blocked/iu.test(location.href)) {
-    return result("error", "本产品在你所在区域不可用", 0, { pageEndDate })
-  }
-
-  // Check for payment-blocked element in iframes
-  const blockedFrame = document.querySelector('iframe[src*="/purchase"]')
-  try {
-    const frameDoc = blockedFrame?.contentDocument || blockedFrame?.contentWindow?.document
-    if (frameDoc?.querySelector('.payment-blocked')) {
-      return result("error", "本产品在你所在区域不可用", 0, { pageEndDate })
-    }
-  } catch (_e) {
-    // Cross-origin iframe — ignore
-  }
-
-  // Also check main document for payment-blocked
-  if (document.querySelector('.payment-blocked')) {
-    return result("error", "本产品在你所在区域不可用", 0, { pageEndDate })
   }
 
   if (isCloudflareChallengePage(document)) {
@@ -374,6 +362,47 @@ async function handleEpicStep({ mode }) {
   return result("needs-manual", "未识别到 Epic 可自动操作按钮", 0, {
     pageEndDate,
   })
+}
+
+// 区域受限可能出现在三个位置：
+// 1) 旧版 /purchase/blocked 页面
+// 2) 当前 document 自身（内容脚本被注入到 /checkout iframe 时）
+// 3) 顶层的同源 /checkout 或 /purchase iframe
+function isEpicRegionBlocked() {
+  if (/\/purchase\/blocked/iu.test(location.href)) {
+    return true
+  }
+
+  if (isEpicRegionBlockedDocument(document)) {
+    return true
+  }
+
+  if (document.querySelector(".payment-blocked")) {
+    return true
+  }
+
+  const frames = Array.from(
+    document.querySelectorAll(
+      'iframe[src*="/checkout"], iframe[src*="/purchase"]',
+    ),
+  )
+
+  for (const frame of frames) {
+    try {
+      const frameDocument = frame.contentDocument
+      if (
+        frameDocument &&
+        (isEpicRegionBlockedDocument(frameDocument) ||
+          frameDocument.querySelector(".payment-blocked"))
+      ) {
+        return true
+      }
+    } catch (_error) {
+      // 跨域 iframe 读不到，交给注入到该 frame 的内容脚本处理。
+    }
+  }
+
+  return false
 }
 
 // 处理新版快捷购买的 /checkout iframe。
@@ -1284,6 +1313,7 @@ function collectAutomationDebug(site, step) {
     epicQuickBuyButton: getEpicQuickBuyButtonSnapshot(),
     epicCaptcha: isEpicCaptchaChallengeVisible(document),
     epicQuickPurchaseOverlay: isEpicQuickPurchaseOverlayPresent(),
+    epicRegionBlocked: site === "epic" ? isEpicRegionBlocked() : false,
     matchedFabOrderButtons: listMatchedButtons(BUTTON_TEXT.fabOrder),
     matchedEpicOrderButtons: listMatchedButtons(BUTTON_TEXT.epicOrder),
     pageTextHint: normalizeText(pageText).slice(0, 200),
